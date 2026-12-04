@@ -19,6 +19,8 @@ class RankingConfig:
     semantic_channel_weight: float = 0.48
     logit_scale: float = 6.0
     top_k: int = 5
+    # 同义边权向排位传播的最大折损（TRAP-63）：最低边权候选的融合分至多被折损该比例
+    edge_weight_max_penalty: float = 0.25
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -31,6 +33,7 @@ class RankingConfig:
             "semantic_channel_weight": self.semantic_channel_weight,
             "logit_scale": self.logit_scale,
             "top_k": self.top_k,
+            "edge_weight_max_penalty": round(float(self.edge_weight_max_penalty), 6),
         }
 
 
@@ -53,6 +56,10 @@ class HeadingCandidate:
     fused_logit: float
     raw_probability: float
     matched_terms: tuple[str, ...] = field(default_factory=tuple)
+    # 支撑该候选的最高同义边权（TRAP-63），原始词元命中为 1.0
+    support_edge_weight: float = 1.0
+    # 是否仅由无语面命中的语义补漏通道支撑
+    semantic_only: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -71,6 +78,8 @@ class HeadingCandidate:
             "fused_logit": round(self.fused_logit, 6),
             "raw_probability": round(self.raw_probability, 6),
             "matched_terms": list(self.matched_terms),
+            "support_edge_weight": round(self.support_edge_weight, 6),
+            "semantic_only": self.semantic_only,
         }
 
 
@@ -86,6 +95,10 @@ class RankingResult:
     logsumexp_value: float
     candidates: tuple[HeadingCandidate, ...]
     all_logits: tuple[float, ...]
+    # 进入排位的全部扩展词项中最低同义边权，向歧义门控传播（TRAP-63/64）
+    min_edge_weight: float = 1.0
+    # 是否存在仅由语义补漏通道支撑的候选
+    has_semantic_only_candidate: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -96,4 +109,6 @@ class RankingResult:
             "max_semantic_cosine": round(self.max_semantic_cosine, 6),
             "logsumexp_value": round(self.logsumexp_value, 6),
             "candidates": [cand.to_dict() for cand in self.candidates],
+            "min_edge_weight": round(self.min_edge_weight, 6),
+            "has_semantic_only_candidate": self.has_semantic_only_candidate,
         }

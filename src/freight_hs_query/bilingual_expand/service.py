@@ -15,6 +15,7 @@ from freight_hs_query.bilingual_expand.lattice_expander import (
 from freight_hs_query.core.tariff_vault import TariffVault
 from freight_hs_query.effective_epoch.contracts import EpochRecord
 from freight_hs_query.effective_epoch.service import EffectiveEpochService
+from freight_hs_query.tariff_glossary.contracts import SemanticRecallConfig
 from freight_hs_query.tariff_glossary.service import TariffGlossaryService
 from freight_hs_query.token_offsets.contracts import TokenizationResult
 from freight_hs_query.token_offsets.service import TokenOffsetService
@@ -42,12 +43,24 @@ class BilingualExpandService:
             abbrev_expansion_weight=float(cfg.get("abbrev_expansion_weight", 0.90)),
             exact_term_weight=float(cfg.get("exact_term_weight", 1.0)),
             include_sub_tokens=bool(cfg.get("include_sub_tokens", True)),
+            semantic_recall_enabled=bool(cfg.get("semantic_recall_enabled", True)),
+            semantic_min_similarity=float(cfg.get("semantic_min_similarity", 0.50)),
+            semantic_min_edge_weight=float(cfg.get("semantic_min_edge_weight", 0.60)),
+            semantic_max_matches_per_term=int(cfg.get("semantic_max_matches_per_term", 3)),
         )
         self._expander = LatticeExpander(vault)
 
     def current_config_digest(self, config: ExpansionConfig | None = None) -> str:
         """返回给定扩展配置的摘要指纹。"""
         return compute_config_digest(config or self.default_config)
+
+    def _recall_config(self, config: ExpansionConfig) -> SemanticRecallConfig:
+        return SemanticRecallConfig(
+            enabled=config.semantic_recall_enabled,
+            min_similarity=config.semantic_min_similarity,
+            min_edge_weight=config.semantic_min_edge_weight,
+            max_matches_per_term=config.semantic_max_matches_per_term,
+        )
 
     def expand_query(
         self,
@@ -81,6 +94,23 @@ class BilingualExpandService:
             epoch_id=active_epoch.epoch_id,
             normalized_terms=tokens.normalized_terms,
         )
+
+        # 无语面命中的英文近义表达：仅对未被词面通道命中的英文词元启用语义补漏（TRAP-60）
+        semantic_matches = []
+        if effective_cfg.semantic_recall_enabled:
+            # 已产生字面/子串命中的查询词元集合（取触发词元本身，而非词典侧触发短语）
+            literal_query_terms = {
+                term
+                for term in tokens.normalized_terms
+                if any(term == trigger or term in trigger or trigger in term for trigger, _ in matched_clusters)
+            }
+            semantic_matches = self.glossary_service.recall_semantic_matches(
+                epoch_id=active_epoch.epoch_id,
+                normalized_terms=tokens.normalized_terms,
+                literal_matched_terms=literal_query_terms,
+                config=self._recall_config(effective_cfg),
+            )
+
         lattice = self._expander.build_and_store(
             token_result=tokens,
             matched_clusters=matched_clusters,
@@ -88,6 +118,8 @@ class BilingualExpandService:
             config=effective_cfg,
             cache_status=cache_status,
             invalidated_entries=invalidated_cnt,
+            semantic_matches=semantic_matches,
+            all_clusters=self.glossary_service.get_snapshot(active_epoch.epoch_id).clusters,
         )
         return tokens, lattice
 

@@ -49,6 +49,8 @@ class ExpansionEvidence:
     matched_synsets: tuple[str, ...]
     expanded_terms: tuple[str, ...]
     hs_hint_weights: dict[str, float]
+    semantic_recall_evidence: tuple[dict[str, Any], ...] = ()
+    min_edge_weight: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -59,6 +61,8 @@ class ExpansionEvidence:
             "matched_synsets": list(self.matched_synsets),
             "expanded_terms": list(self.expanded_terms),
             "hs_hint_weights": {k: round(v, 6) for k, v in sorted(self.hs_hint_weights.items())},
+            "semantic_recall_evidence": list(self.semantic_recall_evidence),
+            "min_edge_weight": round(self.min_edge_weight, 6),
         }
 
 

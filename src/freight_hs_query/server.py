@@ -123,6 +123,10 @@ def dispatch_request(
                 abbrev_expansion_weight=float(raw_cfg.get("abbrev_expansion_weight", 0.90)),
                 exact_term_weight=float(raw_cfg.get("exact_term_weight", 1.0)),
                 include_sub_tokens=bool(raw_cfg.get("include_sub_tokens", True)),
+                semantic_recall_enabled=bool(raw_cfg.get("semantic_recall_enabled", True)),
+                semantic_min_similarity=float(raw_cfg.get("semantic_min_similarity", 0.50)),
+                semantic_min_edge_weight=float(raw_cfg.get("semantic_min_edge_weight", 0.60)),
+                semantic_max_matches_per_term=int(raw_cfg.get("semantic_max_matches_per_term", 3)),
             )
         try:
             result = runtime.process_declaration(

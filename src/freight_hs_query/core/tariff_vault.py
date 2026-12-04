@@ -26,6 +26,10 @@ DEFAULT_POLICY: dict[str, Any] = {
         "abbrev_expansion_weight": 0.9,
         "exact_term_weight": 1.0,
         "cache_ttl_seconds": 3600,
+        "semantic_recall_enabled": True,
+        "semantic_min_similarity": 0.50,
+        "semantic_min_edge_weight": 0.6,
+        "semantic_max_matches_per_term": 3,
     },
     "ranking": {
         "bm25_k1": 1.5,
@@ -37,6 +41,7 @@ DEFAULT_POLICY: dict[str, Any] = {
         "semantic_channel_weight": 0.48,
         "logit_scale": 6.0,
         "top_k": 5,
+        "edge_weight_max_penalty": 0.25,
     },
     "ambiguity_gate": {
         "default_temperature": 1.35,
@@ -47,6 +52,8 @@ DEFAULT_POLICY: dict[str, Any] = {
         "max_normalized_entropy": 0.78,
         "ood_min_lexical_coverage": 0.15,
         "ood_min_semantic_cosine": 0.22,
+        "min_edge_weight_auto_pass": 0.6,
+        "min_top_candidate_edge_weight": 0.65,
     },
 }
 

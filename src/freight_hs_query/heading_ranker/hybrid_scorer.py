@@ -172,8 +172,17 @@ class HybridHeadingScorer:
         weighted_query_terms: dict[str, float],
         hs_hint_weights: dict[str, float],
         original_terms: tuple[str, ...],
+        term_edge_weights: dict[str, float] | None = None,
+        semantic_only_terms: frozenset[str] | None = None,
+        unmatched_original_terms: frozenset[str] | None = None,
+        semantic_support_by_query: dict[str, float] | None = None,
     ) -> RankingResult:
         """对指定纪元的全部 HS 税目计算 BM25、双语语义余弦相似度、RRF/分位数融合分与稳定后验分布。"""
+        term_edge_weights = term_edge_weights or {}
+        semantic_only_terms = semantic_only_terms or frozenset()
+        # 未在词典中产生字面命中、只能靠语义补漏到达的原始查询词元
+        unmatched_original_terms = unmatched_original_terms or frozenset()
+        semantic_support_by_query = semantic_support_by_query or {}
         if not heading_rows:
             return RankingResult(
                 epoch_id=epoch_id,
@@ -208,10 +217,13 @@ class HybridHeadingScorer:
         k1 = float(self.config.bm25_k1)
         b = float(self.config.bm25_b)
 
-        # 1. BM25 词法打分 + 词典 HS 提示增量
+        # 1. BM25 词法打分 + 词典 HS 提示增量（同步累计每税目的同义边权支撑）
         bm25_scores: dict[str, float] = {}
         matched_terms_by_code: dict[str, list[str]] = {}
         matched_original_terms: set[str] = set()
+        support_edge_by_code: dict[str, float] = {}
+        semantic_only_codes: set[str] = set()
+        literal_hit_codes: set[str] = set()
 
         for row in heading_rows:
             code = str(row["hs_code"])
@@ -219,6 +231,10 @@ class HybridHeadingScorer:
             dl = max(len(doc_terms[code]), 1)
             score = 0.0
             hits: list[str] = []
+            code_support = 0.0
+            # 仅在确实存在语义补漏证据时，才可能把候选判为 semantic-only
+            code_semantic_only = bool(semantic_only_terms)
+            code_has_semantic_hit = False
 
             for q_term, q_weight in weighted_query_terms.items():
                 freq = tf_map.get(q_term, 0)
@@ -233,15 +249,39 @@ class HybridHeadingScorer:
                     denom = freq + k1 * (1.0 - b + b * dl / max(avgdl, 1.0))
                     score += q_weight * idf * ((freq * (k1 + 1.0)) / max(denom, 1e-9))
                     hits.append(q_term)
+                    is_semantic_derived = q_term in semantic_only_terms or (
+                        q_term in unmatched_original_terms and bool(semantic_only_terms)
+                    )
+                    # 语义补漏到达的词项按对应召回边权计支撑，不得当作字面 1.0 证据
+                    if is_semantic_derived:
+                        edge_w = float(
+                            semantic_support_by_query.get(
+                                q_term,
+                                min((term_edge_weights.get(t, 1.0) for t in semantic_only_terms), default=1.0),
+                            )
+                        )
+                        code_has_semantic_hit = True
+                    else:
+                        edge_w = float(term_edge_weights.get(q_term, 1.0))
+                    code_support = max(code_support, edge_w)
                     if q_term in original_terms:
                         matched_original_terms.add(q_term)
+                    # 候选只要存在任一非语义派生词项的命中，即拥有真实词法证据
+                    if not is_semantic_derived:
+                        code_semantic_only = False
+                        literal_hit_codes.add(code)
 
             if code in hs_hint_weights and hs_hint_weights[code] > 0.0:
                 score += 4.5 * float(hs_hint_weights[code])
                 hits.append(f"hs_hint:{code}")
+                code_support = max(code_support, float(hs_hint_weights[code]))
 
             bm25_scores[code] = score
             matched_terms_by_code[code] = sorted(set(hits))
+            support_edge_by_code[code] = code_support
+            # 仅当候选的命中全部来自语义补漏通道（且确实存在语义命中）时才标记 semantic-only
+            if code_semantic_only and code_has_semantic_hit and hits:
+                semantic_only_codes.add(code)
 
         # 2. 从纪元词表投影构建查询语义向量并计算余弦相似度
         vec_dim = len(next(iter(doc_vectors.values()))) if doc_vectors else 0
@@ -272,13 +312,32 @@ class HybridHeadingScorer:
             else:
                 semantic_scores[code] = max(0.0, _cosine_similarity(query_vec, doc_vectors[code]))
 
-        # 3. 异构 RRF + 分位数校准融合与数值稳定归一化
+        # 3. 异构 RRF + 分位数校准融合，并施加有界边权折损（TRAP-63：低边权候选不可反超）
         fused_details = self.fuse_heterogeneous_channels(bm25_scores, semantic_scores)
+        max_penalty = float(self.config.edge_weight_max_penalty)
+        penalized_fused: dict[str, float] = {}
+        penalized_logit: dict[str, float] = {}
+        for code, detail in fused_details.items():
+            support = max(0.0, min(1.0, support_edge_by_code.get(code, 1.0)))
+            # 边权 1.0 无折损；边权越低折损越大，且折损幅度有上界，保持单调有序
+            penalty_factor = 1.0 - max_penalty * (1.0 - support)
+            penalized = detail["fused_score"] * penalty_factor
+            penalized_fused[code] = penalized
+            penalized_logit[code] = penalized * float(self.config.logit_scale)
+            detail["support_edge_weight"] = support
+            detail["edge_penalty_factor"] = penalty_factor
+
         ordered_codes = sorted(
             [str(row["hs_code"]) for row in heading_rows],
-            key=lambda c: (-fused_details[c]["fused_score"], -bm25_scores[c], -semantic_scores[c], c),
+            key=lambda c: (
+                -penalized_fused[c],
+                -support_edge_by_code.get(c, 1.0),
+                -bm25_scores[c],
+                -semantic_scores[c],
+                c,
+            ),
         )
-        all_logits = [fused_details[c]["fused_logit"] for c in ordered_codes]
+        all_logits = [penalized_logit[c] for c in ordered_codes]
         lse_val = stable_logsumexp(all_logits)
         probs = stable_softmax(all_logits, temperature=1.0)
         row_by_code = {str(row["hs_code"]): row for row in heading_rows}
@@ -301,10 +360,12 @@ class HybridHeadingScorer:
                     semantic_rank=detail["semantic_rank"],
                     lexical_quantile=detail["lexical_quantile"],
                     semantic_quantile=detail["semantic_quantile"],
-                    fused_score=detail["fused_score"],
-                    fused_logit=detail["fused_logit"],
+                    fused_score=penalized_fused[code],
+                    fused_logit=penalized_logit[code],
                     raw_probability=probs[idx - 1],
                     matched_terms=tuple(matched_terms_by_code[code]),
+                    support_edge_weight=support_edge_by_code.get(code, 1.0),
+                    semantic_only=code in semantic_only_codes and code not in literal_hit_codes,
                 )
             )
 
@@ -316,6 +377,11 @@ class HybridHeadingScorer:
         else:
             cov = 0.0
 
+        active_edge_weights = [
+            float(w) for term, w in term_edge_weights.items() if term in weighted_query_terms
+        ]
+        min_edge_weight = min(active_edge_weights) if active_edge_weights else 1.0
+
         return RankingResult(
             epoch_id=epoch_id,
             total_headings_evaluated=num_docs,
@@ -325,4 +391,9 @@ class HybridHeadingScorer:
             logsumexp_value=lse_val,
             candidates=tuple(candidates),
             all_logits=tuple(all_logits),
+            min_edge_weight=min_edge_weight,
+            has_semantic_only_candidate=any(
+                c.hs_code in semantic_only_codes and c.hs_code not in literal_hit_codes
+                for c in candidates
+            ),
         )

@@ -32,6 +32,8 @@ class AmbiguityGateService:
             max_normalized_entropy=float(cfg.get("max_normalized_entropy", 0.78)),
             ood_min_lexical_coverage=float(cfg.get("ood_min_lexical_coverage", 0.15)),
             ood_min_semantic_cosine=float(cfg.get("ood_min_semantic_cosine", 0.22)),
+            min_edge_weight_auto_pass=float(cfg.get("min_edge_weight_auto_pass", 0.60)),
+            min_top_candidate_edge_weight=float(cfg.get("min_top_candidate_edge_weight", 0.65)),
         )
         self._engine = CalibrationGateEngine(self.config)
         self._active_temperature = self.config.default_temperature

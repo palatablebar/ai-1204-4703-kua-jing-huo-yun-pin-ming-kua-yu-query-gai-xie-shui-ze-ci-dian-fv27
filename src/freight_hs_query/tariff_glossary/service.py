@@ -8,11 +8,15 @@ from typing import Any
 from freight_hs_query.core.tariff_vault import TariffVault, utc_now_iso
 from freight_hs_query.tariff_glossary.contracts import (
     GlossarySnapshot,
+    SemanticMatch,
+    SemanticRecallConfig,
     SynonymEdge,
     SynsetCluster,
     SynsetMember,
 )
+from freight_hs_query.tariff_glossary.semantic_recall import SemanticRecallEngine
 from freight_hs_query.tariff_glossary.synset_merger import (
+    DEFAULT_MIN_EDGE_WEIGHT,
     SynsetMerger,
     normalize_glossary_term,
 )
@@ -21,13 +25,35 @@ from freight_hs_query.tariff_glossary.synset_merger import (
 class TariffGlossaryService:
     """面向税则纪元的双语词典构建、持久化与等价类检索服务。"""
 
-    def __init__(self, vault: TariffVault) -> None:
+    def __init__(
+        self,
+        vault: TariffVault,
+        min_merge_edge_weight: float = DEFAULT_MIN_EDGE_WEIGHT,
+        semantic_recall_config: SemanticRecallConfig | None = None,
+    ) -> None:
         self.vault = vault
+        self.min_merge_edge_weight = float(min_merge_edge_weight)
         self._merger = SynsetMerger()
+        self._recall_engine = SemanticRecallEngine(semantic_recall_config or SemanticRecallConfig())
 
     def merge_edges_preview(self, edges: list[SynonymEdge]) -> tuple[tuple[SynsetCluster, ...], str]:
-        """无副作用纯内存归并预览，用于校验输入顺序无关性。"""
-        return self._merger.merge(edges)
+        """无副作用纯内存归并预览，用于校验输入顺序无关性（启用边权门控与跨章隔离）。"""
+        clusters, digest, _ = self._merger.merge_guarded(
+            edges,
+            min_edge_weight=self.min_merge_edge_weight,
+            enforce_chapter_partition=True,
+        )
+        return clusters, digest
+
+    def merge_edges_with_rejections(
+        self, edges: list[SynonymEdge]
+    ) -> tuple[tuple[SynsetCluster, ...], str, dict[str, list[dict[str, str]]]]:
+        """归并预览并同时返回被边权门控/跨章约束拒绝的边审计清单。"""
+        return self._merger.merge_guarded(
+            edges,
+            min_edge_weight=self.min_merge_edge_weight,
+            enforce_chapter_partition=True,
+        )
 
     def ingest_edges(
         self,
@@ -71,7 +97,11 @@ class TariffGlossaryService:
                 )
                 for row in rows
             ]
-            clusters, glossary_digest = self._merger.merge(all_edges)
+            clusters, glossary_digest, _rejected = self._merger.merge_guarded(
+                all_edges,
+                min_edge_weight=self.min_merge_edge_weight,
+                enforce_chapter_partition=True,
+            )
 
             conn.execute("DELETE FROM synset_members WHERE epoch_id = ?", (epoch_id,))
             for cluster in clusters:
@@ -129,7 +159,7 @@ class TariffGlossaryService:
             (epoch_id,),
         )
         edge_row = self.vault.query_one(
-            "SELECT COUNT(*) AS cnt FROM synonym_edges WHERE epoch_id = ?",
+            "SELECT COUNT(*) AS cnt, MIN(weight) AS min_w FROM synonym_edges WHERE epoch_id = ?",
             (epoch_id,),
         )
         edge_count = int(edge_row["cnt"]) if edge_row else 0
@@ -151,25 +181,52 @@ class TariffGlossaryService:
                     lang=row["lang"],
                 )
             )
-        clusters = tuple(
-            sorted(
-                (
-                    SynsetCluster(
-                        synset_id=sid,
-                        canonical_term=data["canonical_term"],
-                        members=tuple(data["members"]),
-                        hs_hints=tuple(data["hs_hints"]),
-                    )
-                    for sid, data in by_synset.items()
-                ),
-                key=lambda c: (c.canonical_term, c.synset_id),
-            )
+        clusters: list[SynsetCluster] = []
+        # 从同义边重建每簇边权下限与税则章，保证快照携带完整边权证据
+        edge_rows = self.vault.query_all(
+            "SELECT term_a, term_b, weight, hs_hint FROM synonym_edges WHERE epoch_id = ?",
+            (epoch_id,),
         )
+        weight_by_synset: dict[str, list[float]] = {}
+        chapter_by_synset: dict[str, set[str]] = {}
+        synset_by_term: dict[str, str] = {}
+        for sid, data in by_synset.items():
+            for member in data["members"]:
+                synset_by_term[member.normalized_term] = sid
+        for erow in edge_rows:
+            weight = float(erow["weight"])
+            if weight < self.min_merge_edge_weight:
+                continue
+            sid_a = synset_by_term.get(normalize_glossary_term(erow["term_a"]))
+            sid_b = synset_by_term.get(normalize_glossary_term(erow["term_b"]))
+            sid = sid_a or sid_b
+            if sid is None:
+                continue
+            weight_by_synset.setdefault(sid, []).append(weight)
+            chapter = "".join(ch for ch in str(erow["hs_hint"]) if ch.isdigit())[:2]
+            if chapter:
+                chapter_by_synset.setdefault(sid, set()).add(chapter)
+
+        for sid, data in by_synset.items():
+            weights = weight_by_synset.get(sid)
+            min_weight = min(weights) if weights else 1.0
+            chapters = chapter_by_synset.get(sid, set())
+            clusters.append(
+                SynsetCluster(
+                    synset_id=sid,
+                    canonical_term=data["canonical_term"],
+                    members=tuple(data["members"]),
+                    hs_hints=tuple(data["hs_hints"]),
+                    min_edge_weight=min_weight,
+                    chapter_code=min(chapters) if chapters else "",
+                )
+            )
+        clusters.sort(key=lambda c: (c.canonical_term, c.synset_id))
         return GlossarySnapshot(
             epoch_id=epoch_id,
             glossary_revision=revision,
             glossary_digest=stored_digest,
-            clusters=clusters,
+            clusters=tuple(clusters),
             edge_count=edge_count,
         )
 
@@ -194,11 +251,15 @@ class TariffGlossaryService:
             )
             for m in members_rows
         )
+        snapshot = self.get_snapshot(epoch_id)
+        live = next((c for c in snapshot.clusters if c.synset_id == row["synset_id"]), None)
         return SynsetCluster(
             synset_id=row["synset_id"],
             canonical_term=row["canonical_term"],
             members=members,
             hs_hints=tuple(json.loads(row["hs_hints_json"])),
+            min_edge_weight=live.min_edge_weight if live is not None else 1.0,
+            chapter_code=live.chapter_code if live is not None else "",
         )
 
     def match_query_clusters(self, epoch_id: str, normalized_terms: tuple[str, ...]) -> list[tuple[str, SynsetCluster]]:
@@ -237,3 +298,19 @@ class TariffGlossaryService:
                             seen.add(key)
                             matches.append((dict_term, cluster))
         return matches
+
+    def recall_semantic_matches(
+        self,
+        epoch_id: str,
+        normalized_terms: tuple[str, ...],
+        literal_matched_terms: set[str],
+        config: SemanticRecallConfig | None = None,
+    ) -> list[SemanticMatch]:
+        """词表未收录且无字面重合时，按语义近邻通道补漏召回跨语同义等价类（TRAP-60）。"""
+        engine = self._recall_engine if config is None else SemanticRecallEngine(config)
+        snapshot = self.get_snapshot(epoch_id)
+        return engine.recall(
+            query_terms=normalized_terms,
+            clusters=snapshot.clusters,
+            literal_matched_terms=set(literal_matched_terms),
+        )

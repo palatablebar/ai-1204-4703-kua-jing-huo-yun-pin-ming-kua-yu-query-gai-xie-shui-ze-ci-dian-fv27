@@ -160,6 +160,8 @@ class CalibrationGateEngine:
                 ood_flagged=True,
                 rejection_reasons=("DEGRADED_NO_CANDIDATES",),
                 calibrated_candidates=(),
+                min_edge_weight=ranking.min_edge_weight,
+                top_candidate_edge_weight=0.0,
             )
 
         calibrated_all = _local_softmax(ranking.all_logits, temp)
@@ -174,6 +176,8 @@ class CalibrationGateEngine:
                     raw_probability=cand.raw_probability,
                     calibrated_probability=cal_p,
                     fused_logit=cand.fused_logit,
+                    support_edge_weight=cand.support_edge_weight,
+                    semantic_only=cand.semantic_only,
                 )
             )
 
@@ -181,6 +185,7 @@ class CalibrationGateEngine:
         top2_prob = calibrated_items[1].calibrated_probability if len(calibrated_items) > 1 else 0.0
         margin = max(0.0, top1_prob - top2_prob)
         norm_entropy = normalized_shannon_entropy(calibrated_all)
+        top_edge_weight = float(calibrated_items[0].support_edge_weight)
 
         reasons: list[str] = []
         ood_flagged = False
@@ -202,6 +207,15 @@ class CalibrationGateEngine:
         if top1_prob < self.config.min_confidence_auto_pass:
             reasons.append("LOW_CALIBRATED_CONFIDENCE")
 
+        # TRAP-64：边权传入歧义门控，低边权证据即使概率高也不得自动放行
+        if ranking.min_edge_weight < self.config.min_edge_weight_auto_pass:
+            reasons.append("LOW_EDGE_WEIGHT_EVIDENCE")
+        if top_edge_weight < self.config.min_top_candidate_edge_weight:
+            reasons.append("LOW_TOP_CANDIDATE_EDGE_WEIGHT")
+        # 仅由无语面命中的语义补漏通道支撑时，强制人工复核（补漏只保证候选有效，不保证可直接放行）
+        if ranking.has_semantic_only_candidate and calibrated_items[0].semantic_only:
+            reasons.append("SEMANTIC_ONLY_RECALL_REVIEW")
+
         top_hs = calibrated_items[0].hs_code
         if reasons:
             return GateDecision(
@@ -216,6 +230,8 @@ class CalibrationGateEngine:
                 ood_flagged=ood_flagged,
                 rejection_reasons=tuple(reasons),
                 calibrated_candidates=tuple(calibrated_items),
+                min_edge_weight=float(ranking.min_edge_weight),
+                top_candidate_edge_weight=top_edge_weight,
             )
 
         return GateDecision(
@@ -230,4 +246,6 @@ class CalibrationGateEngine:
             ood_flagged=False,
             rejection_reasons=(),
             calibrated_candidates=tuple(calibrated_items),
+            min_edge_weight=float(ranking.min_edge_weight),
+            top_candidate_edge_weight=top_edge_weight,
         )

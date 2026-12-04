@@ -78,6 +78,8 @@ class ProvenanceBuilder:
             matched_synsets=lattice.matched_synsets,
             expanded_terms=lattice.lexical_terms,
             hs_hint_weights=dict(lattice.hs_hint_weights),
+            semantic_recall_evidence=tuple(item.to_dict() for item in lattice.semantic_evidence),
+            min_edge_weight=lattice.min_edge_weight,
         )
 
         cal_by_code = {
@@ -96,6 +98,8 @@ class ProvenanceBuilder:
                 "raw_probability": round(cand.raw_probability, 6),
                 "calibrated_probability": round(cal_by_code.get(cand.hs_code, 0.0), 6),
                 "matched_terms": list(cand.matched_terms),
+                "support_edge_weight": round(cand.support_edge_weight, 6),
+                "semantic_only": cand.semantic_only,
             }
             for cand in ranking.candidates
         )

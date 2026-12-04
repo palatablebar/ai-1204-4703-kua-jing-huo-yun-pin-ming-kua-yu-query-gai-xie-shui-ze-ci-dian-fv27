@@ -9,7 +9,7 @@
 系统采用严格无环的 7 模块物理子包架构（`src/freight_hs_query/`），底层以 SQLite WAL（`core/tariff_vault.py`）承载跨模块状态与版本传播：
 
 1. `token_offsets`：中英混排、缩写、全角规格单位与 Unicode 组合字符保序切分与精确原文字符 Offset 回切验证。
-2. `tariff_glossary`：跨境贸易多语同义等价类词典归并（并查集 + 顺序无关规范代表元与稳定 `synset_id`）。
+2. `tariff_glossary`：跨境贸易多语同义等价类词典边权门控与税则章隔离归并（并查集 + 顺序无关规范代表元与稳定 `synset_id`），并对词表未收录、无字面重合的英文近义表达提供纯标准库确定性语义补漏召回。
 3. `effective_epoch`：税则年度纪元半开生效时间窗管理、重叠冲突检测（`CONFLICT_OVERLAP`）与乐观锁版本号防陈旧覆盖。
 4. `bilingual_expand`：绑定当前活跃税则纪元的双语查询扩展词图构建，以及按 `(query, epoch_id, glossary_revision, glossary_digest, config_digest)` 自动作废旧缓存重算。
 5. `heading_ranker`：BM25 词法通道与双语语义向量通道的 RRF + 经验分位数校准融合（正缩放不变），以及 LogSumExp 数值稳定 Softmax 归一化。

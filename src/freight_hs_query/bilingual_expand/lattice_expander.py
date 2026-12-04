@@ -10,10 +10,11 @@ from freight_hs_query.bilingual_expand.contracts import (
     ExpandedTermNode,
     ExpansionConfig,
     ExpansionLattice,
+    SemanticRecallEvidence,
 )
 from freight_hs_query.core.tariff_vault import TariffVault, compute_digest, utc_now_iso
 from freight_hs_query.effective_epoch.contracts import EpochRecord
-from freight_hs_query.tariff_glossary.contracts import SynsetCluster
+from freight_hs_query.tariff_glossary.contracts import SemanticMatch, SynsetCluster
 from freight_hs_query.token_offsets.contracts import TokenizationResult
 
 SUBTOKEN_SPLIT_RE = re.compile(r"[\s/_]+")
@@ -121,6 +122,8 @@ class LatticeExpander:
         config: ExpansionConfig,
         cache_status: str,
         invalidated_entries: int,
+        semantic_matches: list[SemanticMatch] | None = None,
+        all_clusters: tuple[SynsetCluster, ...] = (),
     ) -> ExpansionLattice:
         """构建双语扩展词图并写入绑定当前纪元与配置指纹的 SQLite 缓存。"""
         config_digest = compute_config_digest(config)
@@ -128,6 +131,8 @@ class LatticeExpander:
         seen_node_keys: set[tuple[str, str]] = set()
         hs_hint_weights: dict[str, float] = {}
         matched_synset_ids: list[str] = []
+        edge_weight_floor = 1.0
+        semantic_matches = semantic_matches or []
 
         # 1. 原始规范化词元入图
         for span in token_result.spans:
@@ -145,10 +150,11 @@ class LatticeExpander:
                         origin="original",
                         synset_id=None,
                         hs_hints=(),
+                        edge_weight=1.0,
                     )
                 )
 
-        # 2. 按命中的同义等价类展开中英双语与缩写节点
+        # 2. 按命中的同义等价类展开中英双语与缩写节点（边权随节点向下游传播）
         for trigger_term, cluster in matched_clusters:
             if cluster.synset_id not in matched_synset_ids:
                 matched_synset_ids.append(cluster.synset_id)
@@ -157,9 +163,13 @@ class LatticeExpander:
                 None,
             )
             trigger_lang = trigger_member.lang if trigger_member is not None else "zh"
+            cluster_edge_floor = float(cluster.min_edge_weight)
+            edge_weight_floor = min(edge_weight_floor, cluster_edge_floor)
 
+            # HS 提示增量按簇最小边权衰减，低边权簇不得获得与高边权簇同等的提示加成
+            hint_boost = max(0.0, cluster_edge_floor)
             for hint in cluster.hs_hints:
-                hs_hint_weights[hint] = max(hs_hint_weights.get(hint, 0.0), 1.0)
+                hs_hint_weights[hint] = max(hs_hint_weights.get(hint, 0.0), hint_boost)
 
             added_for_trigger = 0
             for member in cluster.members:
@@ -175,6 +185,13 @@ class LatticeExpander:
                     origin = "synonym_cross_lang"
                     weight = float(config.cross_lingual_decay)
 
+                # 边权决定节点可信度：取成员边权与簇边权下限的较小值，
+                # 保证经由弱边到达的强成员同样被折损，低边权候选无法反超
+                member_edge = min(
+                    float(member.edge_weight) if member.edge_weight > 0.0 else cluster_edge_floor,
+                    cluster_edge_floor,
+                )
+                effective_weight = weight * member_edge
                 key = (member.normalized_term, origin)
                 if key not in seen_node_keys:
                     seen_node_keys.add(key)
@@ -183,10 +200,11 @@ class LatticeExpander:
                             term=member.normalized_term,
                             source_term=trigger_term,
                             lang=member.lang,
-                            weight=weight,
+                            weight=effective_weight,
                             origin=origin,
                             synset_id=cluster.synset_id,
                             hs_hints=cluster.hs_hints,
+                            edge_weight=member_edge,
                         )
                     )
                     added_for_trigger += 1
@@ -204,12 +222,63 @@ class LatticeExpander:
                                     term=sub_clean,
                                     source_term=member.normalized_term,
                                     lang=member.lang,
-                                    weight=round(weight * 0.85, 6),
+                                    weight=round(effective_weight * 0.85, 6),
                                     origin="sub_token",
                                     synset_id=cluster.synset_id,
                                     hs_hints=cluster.hs_hints,
+                                    edge_weight=member_edge,
                                 )
                             )
+
+        # 3. 无语面命中的英文近义表达：语义补漏召回单独成图，边权与相似度共同决定其权重
+        semantic_evidence: list[SemanticRecallEvidence] = []
+        cluster_by_id = {cluster.synset_id: cluster for _, cluster in matched_clusters}
+        for cluster in all_clusters:
+            cluster_by_id.setdefault(cluster.synset_id, cluster)
+        for match in semantic_matches:
+            cluster = cluster_by_id.get(match.synset_id)
+            if cluster is None:
+                continue
+            if match.synset_id not in matched_synset_ids:
+                matched_synset_ids.append(match.synset_id)
+            edge_weight_floor = min(edge_weight_floor, float(match.edge_weight))
+            semantic_evidence.append(
+                SemanticRecallEvidence(
+                    query_term=match.query_term,
+                    synset_id=match.synset_id,
+                    matched_term=match.matched_term,
+                    similarity=match.similarity,
+                    edge_weight=match.edge_weight,
+                    chapter_code=match.chapter_code,
+                    hs_hints=match.hs_hints,
+                )
+            )
+            # 语义节点权重 = 跨语衰减 × 相似度 × 边权，保证严格低于高边权字面命中
+            base_weight = float(config.cross_lingual_decay)
+            for member in cluster.members:
+                if member.lang not in {"en", "zh", "abbrev"}:
+                    continue
+                sem_weight = base_weight * float(match.similarity) * float(match.edge_weight)
+                origin = "semantic_recall"
+                key = (member.normalized_term, origin)
+                if key not in seen_node_keys:
+                    seen_node_keys.add(key)
+                    nodes.append(
+                        ExpandedTermNode(
+                            term=member.normalized_term,
+                            source_term=match.query_term,
+                            lang=member.lang,
+                            weight=sem_weight,
+                            origin=origin,
+                            synset_id=cluster.synset_id,
+                            hs_hints=cluster.hs_hints,
+                            edge_weight=float(match.edge_weight),
+                            semantic_similarity=float(match.similarity),
+                        )
+                    )
+            for hint in cluster.hs_hints:
+                boosted = float(match.edge_weight) * float(match.similarity)
+                hs_hint_weights[hint] = max(hs_hint_weights.get(hint, 0.0), boosted)
 
         lexical_terms = tuple(sorted({node.term for node in nodes}))
         lattice = ExpansionLattice(
@@ -226,6 +295,8 @@ class LatticeExpander:
             matched_synsets=tuple(sorted(matched_synset_ids)),
             hs_hint_weights=hs_hint_weights,
             lexical_terms=lexical_terms,
+            semantic_evidence=tuple(semantic_evidence),
+            min_edge_weight=edge_weight_floor,
         )
 
         cache_key = compute_cache_key(

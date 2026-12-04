@@ -30,6 +30,7 @@ class HeadingRankerService:
             semantic_channel_weight=float(cfg.get("semantic_channel_weight", 0.48)),
             logit_scale=float(cfg.get("logit_scale", 6.0)),
             top_k=int(cfg.get("top_k", 5)),
+            edge_weight_max_penalty=float(cfg.get("edge_weight_max_penalty", 0.25)),
         )
         self._scorer = HybridHeadingScorer(self.config)
 
@@ -45,6 +46,10 @@ class HeadingRankerService:
             weighted_query_terms=lattice.weighted_terms(),
             hs_hint_weights=lattice.hs_hint_weights,
             original_terms=original_terms,
+            term_edge_weights=lattice.term_edge_weights(),
+            semantic_only_terms=lattice.semantic_only_terms(),
+            unmatched_original_terms=lattice.unmatched_original_terms(),
+            semantic_support_by_query=lattice.semantic_support_edge_by_query(),
         )
 
     def fuse_channels(

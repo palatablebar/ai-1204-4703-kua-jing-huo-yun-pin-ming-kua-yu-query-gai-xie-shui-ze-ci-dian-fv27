@@ -18,6 +18,9 @@ class AmbiguityGateConfig:
     max_normalized_entropy: float = 0.78
     ood_min_lexical_coverage: float = 0.15
     ood_min_semantic_cosine: float = 0.22
+    # 自动放行所要求的最低同义边权与最高候选边权（TRAP-64）
+    min_edge_weight_auto_pass: float = 0.60
+    min_top_candidate_edge_weight: float = 0.65
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -29,6 +32,8 @@ class AmbiguityGateConfig:
             "max_normalized_entropy": self.max_normalized_entropy,
             "ood_min_lexical_coverage": self.ood_min_lexical_coverage,
             "ood_min_semantic_cosine": self.ood_min_semantic_cosine,
+            "min_edge_weight_auto_pass": round(self.min_edge_weight_auto_pass, 6),
+            "min_top_candidate_edge_weight": round(self.min_top_candidate_edge_weight, 6),
         }
 
 
@@ -73,6 +78,8 @@ class CalibratedCandidate:
     raw_probability: float
     calibrated_probability: float
     fused_logit: float
+    support_edge_weight: float = 1.0
+    semantic_only: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -82,6 +89,8 @@ class CalibratedCandidate:
             "raw_probability": round(self.raw_probability, 6),
             "calibrated_probability": round(self.calibrated_probability, 6),
             "fused_logit": round(self.fused_logit, 6),
+            "support_edge_weight": round(self.support_edge_weight, 6),
+            "semantic_only": self.semantic_only,
         }
 
 
@@ -100,6 +109,9 @@ class GateDecision:
     ood_flagged: bool
     rejection_reasons: tuple[str, ...] = field(default_factory=tuple)
     calibrated_candidates: tuple[CalibratedCandidate, ...] = field(default_factory=tuple)
+    # 排位结果传播来的最低/最高候选同义边权（TRAP-64）
+    min_edge_weight: float = 1.0
+    top_candidate_edge_weight: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -114,4 +126,6 @@ class GateDecision:
             "ood_flagged": self.ood_flagged,
             "rejection_reasons": list(self.rejection_reasons),
             "calibrated_candidates": [item.to_dict() for item in self.calibrated_candidates],
+            "min_edge_weight": round(self.min_edge_weight, 6),
+            "top_candidate_edge_weight": round(self.top_candidate_edge_weight, 6),
         }
